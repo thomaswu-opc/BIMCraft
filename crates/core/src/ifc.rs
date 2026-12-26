@@ -1191,9 +1191,31 @@ impl Step {
 
     /// Quantity set `name` of `(name, kind, value)` for `ent`: kind `LENGTH` in mm, `AREA` in m², `VOLUME` in m³.
     fn quantities(&mut self, ent: u64, name: &str, values: &[(&str, &str, f64)], key: u64) {
-        let qs: Vec<u64> = values.iter().map(|(n, kind, v)| self.add(format!("IFCQUANTITY{kind}({},$,$,{},$)", s(n), real(*v)))).collect();
+        let qs: Vec<u64> = values
+            .iter()
+            .map(|(n, kind, v)| {
+                // In m² six decimal places round a wire's section to the nearest whole mm².
+                let value = if matches!(*n, "CrossSectionArea" | "GrossCrossSectionArea") { ratio(*v) } else { real(*v) };
+                self.add(format!("IFCQUANTITY{kind}({},$,$,{value},$)", s(n)))
+            })
+            .collect();
         let set = self.add(format!("IFCELEMENTQUANTITY({},$,{},$,$,({}))", self.guid(QUANTITIES, key), s(name), refs(&qs)));
         self.add(format!("IFCRELDEFINESBYPROPERTIES({},$,$,$,(#{ent}),#{set})", self.guid(QUANTITY_DEFINES, key)));
+    }
+
+    /// A distribution segment's swept outside profile and centre line. The bore and mass are unknown.
+    fn segment_quantities(&mut self, ent: u64, class: &str, g: &crate::runs::Geom, id: Id) {
+        let (set, section) = match class {
+            "IFCPIPESEGMENT" => ("Qto_PipeSegmentBaseQuantities", "GrossCrossSectionArea"),
+            "IFCDUCTSEGMENT" => ("Qto_DuctSegmentBaseQuantities", "GrossCrossSectionArea"),
+            "IFCCABLECARRIERSEGMENT" => ("Qto_CableCarrierSegmentBaseQuantities", "CrossSectionArea"),
+            "IFCCABLESEGMENT" => ("Qto_CableSegmentBaseQuantities", "CrossSectionArea"),
+            _ => return,
+        };
+        let (area, perimeter) = section_measures(g.width, g.depth, g.round);
+        let length = g.length();
+        let values = [("Length", "LENGTH", length), (section, "AREA", area / 1e6), ("OuterSurfaceArea", "AREA", perimeter * length / 1e6)];
+        self.quantities(ent, set, &values, id);
     }
 
     /// A material by name, written once; one the library has, with its colour, for viewers to
@@ -1785,6 +1807,11 @@ fn perimeter(ring: &[P2]) -> f64 {
     ring.iter().zip(ring.iter().cycle().skip(1)).map(|(a, b)| a.dist(*b)).sum()
 }
 
+/// Area (mm²) and perimeter (mm) of the circle or rectangle swept along an axis.
+fn section_measures(width: f64, depth: f64, round: bool) -> (f64, f64) {
+    if round { (std::f64::consts::PI * width * width / 4.0, std::f64::consts::PI * width) } else { (width * depth, 2.0 * (width + depth)) }
+}
+
 /// What a beam or a column measures, for its `Qto_BeamBaseQuantities` or `Qto_ColumnBaseQuantities`: its length (a column's
 /// height), the area of its section (m²), its outer surface (m²) and its volume (m³). The outer surface is the sides only,
 /// perimeter by length, without the two ends, as IFC 4.3 defines it for these sets. IFC gives the gross surface (with the
@@ -1799,13 +1826,8 @@ fn member_quantities(
     profile: Option<&crate::model::Profile>,
     net: Option<f64>,
 ) -> Vec<(&'static str, &'static str, f64)> {
-    let (area, perimeter) = if let Some(p) = profile {
-        (p.area(width, depth), p.perimeter(width, depth))
-    } else if round {
-        (std::f64::consts::PI * width * width / 4.0, std::f64::consts::PI * width)
-    } else {
-        (width * depth, 2.0 * (width + depth))
-    };
+    let (area, perimeter) =
+        if let Some(p) = profile { (p.area(width, depth), p.perimeter(width, depth)) } else { section_measures(width, depth, round) };
     let mut values = vec![
         ("Length", "LENGTH", length),
         ("CrossSectionArea", "AREA", area / 1e6),
@@ -2682,7 +2704,10 @@ pub(crate) fn export_with(m: &Model, reference_rooms: bool, at: Origin, schema: 
                         w.quantities(ent, "Qto_FootingBaseQuantities", &values, id);
                     }
                     // A pipe, duct, conduit, tray, wire or cable: its type is of the segment class it is written as.
-                    _ => w.typed(&format!("{class}TYPE"), kind, &r.type_name, ent),
+                    _ => {
+                        w.typed(&format!("{class}TYPE"), kind, &r.type_name, ent);
+                        w.segment_quantities(ent, class, &g, id);
+                    }
                 }
                 // A beam's material is in its type's material profile set; the others' is the material itself.
                 if !t.material.is_empty() && !matches!(e, Element::Beam(_)) {
@@ -4401,6 +4426,53 @@ mod tests {
             assert_eq!((attrs.len(), attrs[count - 1].as_str()), (count, predefined.as_ref()), "{type_class}");
             if class == "IFCFURNITURE" {
                 assert_eq!(attrs[9], ".NOTDEFINED.", "its assembly place");
+            }
+        }
+    }
+
+    #[test]
+    fn segment_quantities_follow_each_runs_axis_and_outside_section() {
+        use crate::graphics::testing::run;
+        use std::f64::consts::PI;
+
+        let mut s = Session::new();
+        // Two pipes of the same type: a 3-4-5 slope and a riser with no length in plan.
+        run(&mut s, "pipe", json!({"points": [[0, 0], [4000, 0]], "offset": 0, "end_offset": 3000, "type": "PVC 50"}));
+        run(&mut s, "pipe", json!({"points": [[0, 1000], [0, 1000]], "offset": 0, "end_offset": 2100, "type": "PVC 50"}));
+        run(&mut s, "duct", json!({"points": [[0, 2000], [2000, 2000]], "type": "Rectangular 400 x 300"}));
+        run(&mut s, "conduit", json!({"points": [[0, 3000], [3000, 3000]], "type": "PVC 25"}));
+        run(&mut s, "cable_tray", json!({"points": [[0, 4000], [4000, 4000]], "type": "Perforated 100 x 50"}));
+        run(&mut s, "wire", json!({"points": [[0, 5000], [1000, 5000]], "type": "Wire 2.5"}));
+        run(&mut s, "curb", json!({"points": [[0, 6000], [1000, 6000]]}));
+
+        for schema in [Schema::Ifc4, Schema::Ifc4x3] {
+            let f = export_as(&s.model, Origin::Internal, schema);
+            dangling(&f);
+            let pipes = of_kind(&f, "IFCPIPESEGMENT");
+            let carriers = of_kind(&f, "IFCCABLECARRIERSEGMENT");
+            let duct = of_kind(&f, "IFCDUCTSEGMENT")[0];
+            let wire = of_kind(&f, "IFCCABLESEGMENT")[0];
+            assert_eq!(of_kind(&f, "IFCELEMENTQUANTITY").len(), 6, "one per segment, none for the curb");
+            for (ent, set, section, length, area, surface) in [
+                (pipes[0], "Qto_PipeSegmentBaseQuantities", "GrossCrossSectionArea", 5000.0, PI * 0.025_f64.powi(2), PI * 0.05 * 5.0),
+                (pipes[1], "Qto_PipeSegmentBaseQuantities", "GrossCrossSectionArea", 2100.0, PI * 0.025_f64.powi(2), PI * 0.05 * 2.1),
+                (duct, "Qto_DuctSegmentBaseQuantities", "GrossCrossSectionArea", 2000.0, 0.12, 2.8),
+                (
+                    carriers[0],
+                    "Qto_CableCarrierSegmentBaseQuantities",
+                    "CrossSectionArea",
+                    3000.0,
+                    PI * 0.0125_f64.powi(2),
+                    PI * 0.025 * 3.0,
+                ),
+                (carriers[1], "Qto_CableCarrierSegmentBaseQuantities", "CrossSectionArea", 4000.0, 0.005, 1.2),
+                (wire, "Qto_CableSegmentBaseQuantities", "CrossSectionArea", 1000.0, PI * 0.002_f64.powi(2), PI * 0.004),
+            ] {
+                let q = quantities_of(&f, ent, set);
+                assert_eq!(q.len(), 3, "{set} on #{ent}: {q:?}");
+                assert_eq!(q["Length"], length);
+                assert!((q[section] - area).abs() < 1e-10, "{set} section: {q:?}");
+                assert!((q["OuterSurfaceArea"] - surface).abs() < 1e-6, "{set} sides: {q:?}");
             }
         }
     }
